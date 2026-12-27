@@ -7,8 +7,9 @@
 //!
 //! A host has memory, slots and a speed. It sends a heartbeat every 15 s and right
 //! after an attempt ends, brings a runner up in 15 s, and frees a slot 5 s after a
-//! job ends. One may refuse a launch for memory by a check of its own. A job's memory ramps up to its peak. A runner takes any queued job of
-//! its queue, as GitHub hands them out: usually the oldest.
+//! job ends. One may refuse a launch for memory by a check of its own. A job's
+//! memory ramps up to its peak. A runner takes any queued job of its queue, as
+//! GitHub hands them out: usually the oldest.
 //!
 //! Each scenario repeats its workload over rounds, statistics accumulating from
 //! empty, under three policies: round-robin (the only code here that decides

@@ -1573,11 +1573,17 @@ impl Placement {
         let open_to = |c: &Candidate| untried(c) && fit(c) && free(c) && !held.contains(&c.host_id);
         let able = |c: &Candidate| tried.get(&c.host_id).is_none_or(|(able, _)| *able);
         // The host to hold if this queue goes on waiting for memory: if the biggest
-        // cannot take its job, none can.
+        // cannot take its job, none can. None while it is this queue's own profile
+        // that is full there: keeping others off that host frees nothing for it.
         let to_hold = candidates
             .iter()
             .filter(|c| fit(c) && able(c))
             .max_by_key(|c| (c.ram_bytes, std::cmp::Reverse(&c.host_id)))
+            .filter(|c| {
+                tried
+                    .get(&c.host_id)
+                    .is_none_or(|(_, why)| *why != RefusalReason::MaxCapacity.as_str())
+            })
             .map(|c| c.host_id.clone());
         // Every connected host not eligible, and why: for the dashboard.
         let filtered: Vec<Filtered> = connected
@@ -4068,6 +4074,34 @@ mod tests {
         assert_eq!(two.reason(&mem), Some(Unplaced::MemoryHeld));
         assert!(two.place(&light).await > 0);
         assert_eq!(two.place(&mem).await, 1);
+    }
+
+    /// The small Mac lacks the memory and the big one refuses only because the
+    /// queue's own profile is full there: holding the big one would help nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_where_the_queues_own_profile_is_full_is_not_held() {
+        let two = TwoQueues::new();
+        let refused_by_big = |reason: RefusalReason| {
+            let tried = HashMap::from([
+                ("small".to_string(), (true, RefusalReason::Memory.as_str())),
+                ("big".to_string(), (true, reason.as_str())),
+            ]);
+            let offered = two.placement.offer(
+                &two.mem,
+                &tried,
+                Some(Unplaced::Refused(reason)),
+                &mut Rebalanced::default(),
+                &mut None,
+            );
+            assert!(offered.is_none());
+            two.placement
+                .state()
+                .held_from(&two.light, crate::clock::now())
+        };
+        refused_by_big(RefusalReason::MaxCapacity);
+        tokio::time::advance(MEMORY_HOLD_AFTER).await;
+        assert!(refused_by_big(RefusalReason::MaxCapacity).is_empty());
+        assert!(refused_by_big(RefusalReason::Memory).contains("big"));
     }
 
     /// A wait outlasts a launch still being offered and a host with no free slot;

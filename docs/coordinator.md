@@ -512,7 +512,8 @@ and labels), not a single job:
    not the filter, so another job's heavy samples never keep it waiting, though it may land on a host
    too small for what it turns out to need. It reserves at most `COORDINATOR_DEFAULT_JOB_RAM`. Nor is anything filtered when the
    demand plus the margin is more than the total memory of every host that serves the queue, a host
-   with no slot free just now or whose refusal says only that its slots are taken included: no host could
+   with no slot free just now, whose refusal says only that its slots are taken, or that is
+   [held for another queue](#a-long-wait-for-memory) included: no host could
    ever hold it, so the job runs where the score says. When the biggest hosts are all free to take it, idle and still too
    short, what holds their memory is nothing placement can wait out, and the job runs on one of them.
    Otherwise the job waits for a host big enough, and does not start on one too small because that
@@ -590,8 +591,10 @@ so some of its slots can stand idle while its running jobs finish.
 - An accepted launch ends the queue's wait: its next job waits 5 minutes of its own before it holds a host.
 - A hold lasts at most an hour, then the wait starts over: what keeps the memory may be nothing
   placement can wait out.
-- Only memory counts: a queue whose hosts are merely full (`no_free_slot`) holds none, so other queues can
-  still take the slots as they free.
+- Only memory starts a wait: a queue whose hosts were only ever full (`no_free_slot`) holds none, so other
+  queues can still take the slots as they free. Full hosts do not end a wait already begun.
+- Nor is a host held while it refuses the job with `max_capacity`: the queue's own profile is full there,
+  and keeping other queues off frees nothing for it.
 - Only coordinated launches are held back, not runners a host starts from its own demand.
 
 The log says `a host is held for a queue that waits for memory` when it begins. Waits are kept in memory: a

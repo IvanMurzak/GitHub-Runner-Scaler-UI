@@ -944,7 +944,8 @@ pub struct Demand {
     /// Any statistics at all for this queue: its keys or its repository.
     pub measured: bool,
     /// The most memory of any host that could serve this queue but is no contender
-    /// now, its slots taken (`u64::MAX` when one's memory is unknown).
+    /// now, its slots taken or held for another queue (`u64::MAX` when one's memory
+    /// is unknown).
     pub fleet_ram: Option<u64>,
 }
 
