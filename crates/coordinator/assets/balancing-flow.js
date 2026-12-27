@@ -2343,7 +2343,7 @@
       // filtered
       $('dec-filtered-wrap').hidden = !d.filtered.length;
       $('dec-filtered').innerHTML = d.filtered.map((f) => {
-        const cls = f.reason === 'no_free_slot' || f.reason === 'tried' ? 'reason is-warn' : 'reason';
+        const cls = f.reason === 'no_free_slot' || f.reason === 'memory_held' || f.reason === 'tried' ? 'reason is-warn' : 'reason';
         return '<li data-host="' + esc(f.host_id) + '">' + esc(hostName(f.host_id)) + '<span class="' + cls + '">' + esc(filterText(f)) + '</span></li>';
       }).join('');
 

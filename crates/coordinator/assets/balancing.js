@@ -49,6 +49,7 @@
   const REASON_TEXT = {
     offline: 'offline', not_connected: 'offline', unfit: 'unfit', draining: 'draining',
     unfit_or_draining: 'unfit or draining', no_free_slot: 'no free slot', no_memory_fit: 'no memory fit',
+    memory_held: 'held for a longer wait',
     no_candidate: 'no candidate', tried: 'asked already', refused: 'refused', unanswered: 'no answer',
     host_capacity: 'host full', max_capacity: 'profile max', memory: 'memory', stale: 'stale lease',
     disabled: 'profile disabled', unknown_profile: 'unknown profile', not_coordinated: 'not coordinated',

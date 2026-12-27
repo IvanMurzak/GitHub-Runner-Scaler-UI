@@ -7,7 +7,7 @@
 //!
 //! A host has memory, slots and a speed. It sends a heartbeat every 15 s and right
 //! after an attempt ends, brings a runner up in 15 s, and frees a slot 5 s after a
-//! job ends. A job's memory ramps up to its peak. A runner takes any queued job of
+//! job ends. One may refuse a launch for memory by a check of its own. A job's memory ramps up to its peak. A runner takes any queued job of
 //! its queue, as GitHub hands them out: usually the oldest.
 //!
 //! Each scenario repeats its workload over rounds, statistics accumulating from
@@ -40,7 +40,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use runner_manager_coordinator::placement::{CLAIM_GRACE, JobKey, Placement, TICK};
+use runner_manager_coordinator::placement::{
+    CLAIM_GRACE, JobKey, MEMORY_HOLD_AFTER, Placement, TICK,
+};
 use runner_manager_coordinator::registry::{Coverage, OUTBOUND_QUEUE, Outbound, Registry};
 use runner_manager_coordinator::stats::{
     DEFAULT_CPU_BUSY_PERCENT, DEFAULT_MIN_DISK_FREE, JobIdentity, JobTimes, Statistics,
@@ -68,6 +70,8 @@ const ATTEMPT_STARTED_MS: u64 = 1_000;
 const WEBHOOK_MS: (u64, u64) = (200, 2_000);
 /// How long GitHub takes to fail a job whose runner vanished.
 const LOST_RUNNER_MS: u64 = 600_000;
+/// What a host that checks its memory keeps free beyond a job's peak.
+const HOST_MARGIN: u64 = GIB;
 /// Between rounds: every lease and reservation of the last one has lapsed.
 const ROUND_GAP_MS: u64 = 30 * 60_000;
 const ROUND_DEADLINE_MS: u64 = 8 * 60 * 60_000;
@@ -140,6 +144,9 @@ struct HostSpec {
     disk_free: u64,
     /// Repositories this host keeps a persistent workspace for.
     warm: &'static [&'static str],
+    /// It checks its own memory before it accepts a launch (`HostMemory`), as
+    /// placement cannot: every running job holds its peak until it ends.
+    admits: bool,
 }
 
 const fn host(id: &'static str, gib: u64, slots: u32, speed: f64, pool: &'static str) -> HostSpec {
@@ -156,6 +163,7 @@ const fn host(id: &'static str, gib: u64, slots: u32, speed: f64, pool: &'static
         background_cpu: 0,
         disk_free: 200 * GIB,
         warm: &[],
+        admits: false,
     }
 }
 
@@ -339,6 +347,27 @@ fn owner_fleet(_round: usize) -> Vec<JobSpec> {
     jobs
 }
 
+/// One job of each of seven repositories, a minute and a half apart, on a big Mac
+/// that takes one of them at a time by its own check. The small Mac holds none.
+fn memory_contended(_round: usize) -> Vec<JobSpec> {
+    [
+        "octo/app",
+        "octo/plugin",
+        "octo/engine",
+        "octo/server",
+        "octo/cli",
+        "octo/site",
+        "octo/tool",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, repo)| JobSpec {
+        pool: MACOS,
+        ..job(index as u64 * 90, repo, "mac-test", 240, 8.2)
+    })
+    .collect()
+}
+
 fn scenarios() -> Vec<Scenario> {
     let warm_mid = HostSpec {
         warm: &["octo/a"],
@@ -485,6 +514,25 @@ fn scenarios() -> Vec<Scenario> {
             vanishes: None,
             history: &[],
         },
+        Scenario {
+            name: "11 waiting for memory",
+            hosts: vec![
+                HostSpec {
+                    os: "macos",
+                    os_ram: 7 * GIB,
+                    admits: true,
+                    ..host("mac-m6-24", 24, 6, 1.0, MACOS)
+                },
+                HostSpec {
+                    os: "macos",
+                    ..host("mac-m1-8", 8, 1, 0.7, MACOS)
+                },
+            ],
+            rounds: 4,
+            jobs: memory_contended,
+            vanishes: None,
+            history: &[],
+        },
     ]
 }
 
@@ -520,6 +568,9 @@ struct Metrics {
     busy_starts: u32,
     low_disk_starts: u32,
     wrong_pool_starts: u32,
+    /// Jobs that started on a host ahead of another repository's job queued
+    /// before them, which had long waited and then ran there.
+    overtakes: u32,
 }
 
 #[derive(Debug)]
@@ -797,6 +848,32 @@ impl Sim {
                 .sum::<u64>()
     }
 
+    /// The heaviest job of `key`'s repository, which a runner of it stands for.
+    fn heaviest(&self, key: &JobKey) -> u64 {
+        self.jobs
+            .iter()
+            .filter(|job| job.key.repository == key.repository)
+            .map(|job| job.spec.peak)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The host's own check: with nothing running a runner always starts.
+    fn has_memory_for(&self, host: usize, key: &JobKey) -> bool {
+        let live: Vec<u64> = self
+            .runners
+            .iter()
+            .filter(|runner| {
+                runner.host == host
+                    && !matches!(runner.state, RunnerState::Exiting | RunnerState::Gone)
+            })
+            .map(|runner| self.heaviest(&runner.key))
+            .collect();
+        let spec = &self.hosts[host].spec;
+        let needed = live.iter().sum::<u64>() + self.heaviest(key) + HOST_MARGIN;
+        live.is_empty() || spec.ram - spec.os_ram >= needed
+    }
+
     fn heartbeat_of(&self, host: usize) -> Heartbeat {
         let spec = &self.hosts[host].spec;
         let free = spec.slots.saturating_sub(self.slots_used(host));
@@ -880,20 +957,22 @@ impl Sim {
                 match message {
                     Outbound::Send(ServerMessage::Launch(launch)) => {
                         let spec = self.hosts[index].spec.clone();
-                        let answer = if self.slots_used(index) < spec.slots {
-                            // Its runner serves the queue of the job it was launched
-                            // for: `repository#job id`.
-                            let key = launch
-                                .job_key
-                                .rsplit_once('#')
-                                .and_then(|(_, id)| id.parse::<u64>().ok())
-                                .and_then(|id| self.jobs.iter().find(|job| job.id == id))
-                                .map(|job| job.key.clone())
-                                .expect("every queued job here is named: a launch names one");
+                        // Its runner serves the queue of the job it was launched
+                        // for: `repository#job id`.
+                        let key = launch
+                            .job_key
+                            .rsplit_once('#')
+                            .and_then(|(_, id)| id.parse::<u64>().ok())
+                            .and_then(|id| self.jobs.iter().find(|job| job.id == id))
+                            .map(|job| job.key.clone())
+                            .expect("every queued job here is named: a launch names one");
+                        let answer = if self.slots_used(index) >= spec.slots {
+                            LaunchAck::refused(launch.lease_id, RefusalReason::HostCapacity)
+                        } else if spec.admits && !self.has_memory_for(index, &key) {
+                            LaunchAck::refused(launch.lease_id, RefusalReason::Memory)
+                        } else {
                             self.start_runner(index, Some(launch.lease_id.clone()), key);
                             LaunchAck::accepted(launch.lease_id)
-                        } else {
-                            LaunchAck::refused(launch.lease_id, RefusalReason::HostCapacity)
                         };
                         if let Some(placement) = &self.placement {
                             placement.acknowledged(spec.id, answer);
@@ -1361,6 +1440,25 @@ impl Sim {
             .count() as u32
     }
 
+    /// See [`Metrics::overtakes`]. "Long" leaves a runner on its way when the host
+    /// began to be held the time to come up.
+    fn overtakes(&self) -> u32 {
+        let long = MEMORY_HOLD_AFTER.as_millis() as u64 + 2 * BRING_UP_MS;
+        let overtook = |job: &Job, waiting: &Job| {
+            job.key != waiting.key
+                && job.host == waiting.host
+                && job.queued_at > waiting.queued_at
+                && job.started_at.is_some_and(|at| {
+                    at > waiting.queued_at + long
+                        && waiting.started_at.is_some_and(|started| at < started)
+                })
+        };
+        self.jobs
+            .iter()
+            .filter(|job| self.jobs.iter().any(|waiting| overtook(job, waiting)))
+            .count() as u32
+    }
+
     fn finish_round(&mut self, start: u64) -> Metrics {
         let now = self.now();
         // Whatever never ran is forgotten, so it does not haunt the next round.
@@ -1435,6 +1533,7 @@ impl Sim {
             busy_starts: self.started_on(|host, _| host.background_cpu >= BUSY_PERCENT),
             low_disk_starts: self.started_on(|host, _| host.disk_free < LOW_DISK),
             wrong_pool_starts: self.started_on(|host, job| !host.serves(job.spec.pool)),
+            overtakes: self.overtakes(),
         }
     }
 }
@@ -1485,12 +1584,13 @@ fn merged(rounds: &[Metrics]) -> Metrics {
         busy_starts: total(|m| m.busy_starts),
         low_disk_starts: total(|m| m.low_disk_starts),
         wrong_pool_starts: total(|m| m.wrong_pool_starts),
+        overtakes: total(|m| m.overtakes),
     }
 }
 
 fn row(scenario: &str, policy: &str, round: &str, m: &Metrics) -> String {
     format!(
-        "| {scenario} | {policy} | {round} | {} | {} | {} | {} | {} | {}s / {} / {} | {} ({}) | {} | {} | {} | {} / {} / {} |",
+        "| {scenario} | {policy} | {round} | {} | {} | {} | {} | {} | {}s / {} / {} | {} ({}) | {} | {} | {} | {} / {} / {} | {} |",
         m.makespan_s,
         m.wait_p50_s,
         m.wait_p95_s,
@@ -1507,6 +1607,7 @@ fn row(scenario: &str, policy: &str, round: &str, m: &Metrics) -> String {
         m.busy_starts,
         m.low_disk_starts,
         m.wrong_pool_starts,
+        m.overtakes,
     )
 }
 
@@ -1530,8 +1631,8 @@ fn table(results: &[ScenarioResult]) -> String {
     let mut table = String::from(
         "| Scenario | Policy | Round | Makespan s | Wait p50 s | p95 s | max s | Mean run s | \
          Over RAM (time / GiB·s / peak GiB) | Misfits (measured) | Spread pts | Starved | Lost | \
-         Starts busy / low disk / wrong pool |\n\
-         |---|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|\n",
+         Starts busy / low disk / wrong pool | Overtakes |\n\
+         |---|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|---:|\n",
     );
     let mut add = |name: &str, policy: &str, round: &str, metrics: &Metrics| {
         writeln!(table, "{}", row(name, policy, round, metrics)).expect("a string");
@@ -1859,6 +1960,17 @@ fn check(results: &[ScenarioResult]) -> Vec<String> {
             "9: avoiding the busy host should run jobs faster: {} vs {} s",
             busy.weighted_from(1).mean_run_s,
             busy.round_robin.mean_run_s
+        ),
+    );
+
+    // Scenario 11: a job that has waited long for memory gets it before jobs
+    // another repository queued later, and memory stays safe.
+    let learned = of("11").weighted_from(2);
+    expect(
+        learned.overtakes == 0 && learned.over_gib_s == 0,
+        format!(
+            "11: {} jobs overtook one waiting for memory, {} GiB·s overcommitted",
+            learned.overtakes, learned.over_gib_s
         ),
     );
     failures

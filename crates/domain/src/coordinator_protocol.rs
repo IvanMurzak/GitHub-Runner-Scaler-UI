@@ -1132,8 +1132,8 @@ pub struct PendingQueue {
     /// How long its oldest announced job has waited.
     pub oldest_wait_secs: Option<u64>,
     /// Why no more is placed: `no_candidate`, `unfit_or_draining`,
-    /// `no_free_slot`, `no_memory_fit`, `refused`, `unanswered`, or `None`
-    /// while a placement is under way.
+    /// `no_free_slot`, `no_memory_fit`, `memory_held`, `refused`, `unanswered`,
+    /// or `None` while a placement is under way.
     pub reason: Option<String>,
     /// For `refused`: the host's reason (`max_capacity`, ...).
     pub refusal: Option<String>,
