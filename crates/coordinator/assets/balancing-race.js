@@ -15,7 +15,7 @@
   const REASON = {
     no_free_slot: 'No free slot', unfit_or_draining: 'Unfit or draining', unfit: 'Unfit', draining: 'Draining',
     no_memory_fit: 'Not enough memory', no_candidate: 'No candidate', tried: 'Asked already', refused: 'Refused',
-    unanswered: 'No answer', cancelled: 'Cancelled', expired: 'Expired',
+    memory_held: 'Held for another job', unanswered: 'No answer', cancelled: 'Cancelled', expired: 'Expired',
   };
   const REFUSAL = {
     max_capacity: 'profile at max capacity', host_capacity: 'host at capacity', memory: 'not enough memory',
@@ -504,6 +504,7 @@
         if (a && a.outcome === 'unanswered') { add('w-h err', hostName(a.host_id) + ' did not answer. '); add('', 'The next decision asks the machine next in line.'); return; }
         if (D.unplaced === 'no_free_slot') add('w-h err', 'No machine can take it right now: every candidate is full. ');
         else if (D.unplaced === 'no_memory_fit') add('w-h err', 'No machine has the memory for it right now. ');
+        else if (D.unplaced === 'memory_held') add('w-h err', 'The machine it could use is held for a job that has waited longer for memory. ');
         else if (D.unplaced === 'unfit_or_draining') add('w-h err', 'Every machine that serves it is unfit or draining. ');
         else if (D.unplaced === 'refused' || D.unplaced === 'unanswered') add('w-h err', 'Every machine asked this round refused or did not answer. ');
         else if (D.unplaced === 'cancelled' || D.unplaced === 'expired') add('w-h err', 'The launch was ' + D.unplaced + ' before its runner started. ');
@@ -682,6 +683,7 @@
     function outText(row, it, D) {
       const f = row.filt;
       if (f && f.reason === 'no_free_slot') return f.capacity ? 'all ' + f.capacity + ' slots taken' : 'no free slot';
+      if (f && f.reason === 'memory_held') return 'kept free for a job that has waited longer for memory';
       if (f && f.reason === 'tried') return 'asked this round: ' + (f.detail === 'unanswered' ? 'no answer' : REFUSAL[f.detail] || B.reasonText(f.detail));
       if (f && f.detail === 'draining') return 'draining — takes no new jobs';
       if (f && f.detail === 'unfit') return 'host doctor check failing';

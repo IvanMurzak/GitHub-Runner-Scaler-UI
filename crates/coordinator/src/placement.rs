@@ -53,6 +53,11 @@
 //! that can take the job now, never excluded outright. Among the rest, idle
 //! cores add to the score.
 //!
+//! A queue short of memory for [`MEMORY_HOLD_AFTER`] **holds** the biggest host
+//! that could take its job: no other queue is given a launch there until the job
+//! is, or jobs queued later would take the memory each time some is freed. The
+//! whole host: it may refuse by figures of its own that placement does not know.
+//!
 //! An `rm-pool-any` job has candidates of every operating system: every
 //! host whose profile carries that label.
 //!
@@ -129,6 +134,14 @@ pub const CLAIM_HOLD: Duration = Duration::from_secs(30);
 /// after its runner took it: a build reaches its peak minutes in, and until
 /// then the host's heartbeat still shows that memory free.
 pub const RAMP_HOLD: Duration = Duration::from_secs(2 * 60);
+
+/// How long a queue waits for memory before the biggest host that could take
+/// its job is held for it: no other queue is given a launch there.
+pub const MEMORY_HOLD_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How long such a hold lasts at most: what keeps the memory may be nothing
+/// placement can wait out. The queue's wait then starts over.
+pub const MEMORY_HOLD_AT_MOST: Duration = Duration::from_secs(60 * 60);
 
 /// How often leases expire and unplaced jobs are retried.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -245,6 +258,9 @@ pub enum Unplaced {
     NoFreeSlot,
     /// No candidate's free memory holds the queue's measured estimate.
     NoMemoryFit,
+    /// Every candidate with a free slot is held for a queue that has waited
+    /// longer for memory ([`MEMORY_HOLD_AFTER`]).
+    MemoryHeld,
     /// The last candidate tried refused, for this reason.
     Refused(RefusalReason),
     /// The last candidate tried did not answer, or could not be reached.
@@ -259,6 +275,7 @@ impl Unplaced {
             Self::UnfitOrDraining => "unfit_or_draining",
             Self::NoFreeSlot => "no_free_slot",
             Self::NoMemoryFit => "no_memory_fit",
+            Self::MemoryHeld => "memory_held",
             Self::Refused(_) => "refused",
             Self::Unanswered => "unanswered",
         }
@@ -284,6 +301,18 @@ struct Runner {
     at: Instant,
 }
 
+/// A queue short of runners for want of memory, since when, and the host it holds.
+/// It ends when a host accepts a launch for the queue: its next job waits anew.
+#[derive(Debug)]
+struct MemoryWait {
+    since: Instant,
+    /// The host held once the wait reaches [`MEMORY_HOLD_AFTER`]; `None` while no
+    /// candidate could take the job, or something else keeps it.
+    host_id: Option<String>,
+    /// When the hold took effect.
+    held_since: Option<Instant>,
+}
+
 /// Memory a job whose lease closed may yet grow into.
 #[derive(Debug)]
 struct Ramping {
@@ -304,6 +333,7 @@ struct State {
     unplaced: HashMap<JobKey, (Unplaced, Option<Instant>)>,
     /// What decided each queue's last weighing, for that log line.
     fit: HashMap<JobKey, FitFigures>,
+    memory_waits: HashMap<JobKey, MemoryWait>,
     /// Runners whose `attempt_started` came in, by lower-cased name.
     runners: HashMap<String, Runner>,
     /// Jobs a webhook said a runner took before its host reported that
@@ -526,6 +556,78 @@ impl State {
             leases: u32::try_from(self.leases_for(key)).unwrap_or(u32::MAX),
             ..LoggedDecision::default()
         }
+    }
+
+    /// The hosts held for queues that have waited longer for memory than `key`.
+    /// The longest wait is never held up, so two queues never block each other.
+    fn held_from(&self, key: &JobKey, now: Instant) -> HashSet<String> {
+        let own = self.memory_waits.get(key).map(|wait| (wait.since, key));
+        self.memory_waits
+            .iter()
+            .filter(|(other, wait)| {
+                *other != key
+                    && now.saturating_duration_since(wait.since) >= MEMORY_HOLD_AFTER
+                    && own.is_none_or(|own| (wait.since, *other) < own)
+            })
+            .filter_map(|(_, wait)| wait.host_id.clone())
+            .collect()
+    }
+
+    /// `key` was not placed: for want of memory (`short_of_memory`), or for a
+    /// reason that starts no wait but does not end one either. `host_id` is the
+    /// host to hold for it.
+    fn note_memory_wait(&mut self, key: &JobKey, short_of_memory: bool, host_id: Option<String>) {
+        let now = crate::clock::now();
+        if short_of_memory {
+            self.memory_waits
+                .entry(key.clone())
+                .or_insert_with(|| MemoryWait {
+                    since: now,
+                    host_id: None,
+                    held_since: None,
+                });
+        }
+        let held = self.held_from(key, now);
+        let Some(wait) = self.memory_waits.get_mut(key) else {
+            return;
+        };
+        wait.host_id = host_id;
+        let waited = now.saturating_duration_since(wait.since);
+        if let Some(host_id) = wait.host_id.as_ref().filter(|id| !held.contains(*id))
+            && wait.held_since.is_none()
+            && waited >= MEMORY_HOLD_AFTER
+        {
+            wait.held_since = Some(now);
+            tracing::info!(
+                %host_id,
+                waited_secs = waited.as_secs(),
+                "a host is held for a queue that waits for memory"
+            );
+        }
+    }
+
+    /// Ends the waits of queues every job of which has a launch some host
+    /// accepted, and the holds that lasted [`MEMORY_HOLD_AT_MOST`]. A launch still
+    /// being offered ends none: its host may refuse it.
+    fn expire_memory_waits(&mut self, now: Instant) {
+        let (leases, queues) = (&self.leases, &self.queues);
+        self.memory_waits.retain(|key, wait| {
+            let answered = leases
+                .values()
+                .filter(|lease| &lease.key == key && lease.state != LeaseState::Offered)
+                .count();
+            let waiting = queues.get(key).map_or(0, Queue::len) > answered;
+            let lapsed = wait
+                .held_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= MEMORY_HOLD_AT_MOST);
+            if waiting && lapsed {
+                tracing::warn!(
+                    host_id = wait.host_id.as_deref(),
+                    "a host is no longer held: the memory its queue waits for was not freed in time"
+                );
+            }
+            waiting && !lapsed
+        });
     }
 
     /// Records why `key` is short of runners; logs it at most once a minute.
@@ -1205,6 +1307,7 @@ impl Placement {
                 .retain(|_, (at, _)| now.saturating_duration_since(*at) < JOB_MEMORY);
         }
         state.queues.retain(|_, queue| queue.len() > 0);
+        state.expire_memory_waits(now);
         let short: Vec<JobKey> = state
             .queues
             .iter()
@@ -1368,6 +1471,7 @@ impl Placement {
                             lease.state = LeaseState::Accepted;
                             let lease = lease.clone();
                             state.note(EventKind::Accepted, &lease_id, &host_id, Some(&lease));
+                            state.memory_waits.remove(key);
                         }
                     }
                     report.accepted += 1;
@@ -1460,11 +1564,27 @@ impl Placement {
             state.fit.remove(key);
             return None;
         }
+        let held = state.held_from(key, crate::clock::now());
         let untried = |candidate: &Candidate| !tried.contains_key(&candidate.host_id);
         let free = |candidate: &Candidate| {
             candidate.heartbeat.free_slots
                 > state.unreported_on(&candidate.host_id, candidate.heartbeat_at)
         };
+        let open_to = |c: &Candidate| untried(c) && fit(c) && free(c) && !held.contains(&c.host_id);
+        let able = |c: &Candidate| tried.get(&c.host_id).is_none_or(|(able, _)| *able);
+        // The host to hold if this queue goes on waiting for memory: if the biggest
+        // cannot take its job, none can. None while it is this queue's own profile
+        // that is full there: keeping others off that host frees nothing for it.
+        let to_hold = candidates
+            .iter()
+            .filter(|c| fit(c) && able(c))
+            .max_by_key(|c| (c.ram_bytes, std::cmp::Reverse(&c.host_id)))
+            .filter(|c| {
+                tried
+                    .get(&c.host_id)
+                    .is_none_or(|(_, why)| *why != RefusalReason::MaxCapacity.as_str())
+            })
+            .map(|c| c.host_id.clone());
         // Every connected host not eligible, and why: for the dashboard.
         let filtered: Vec<Filtered> = connected
             .iter()
@@ -1493,6 +1613,8 @@ impl Placement {
                         free_slots: Some(c.heartbeat.free_slots),
                         ..Filtered::new(&c.host_id, FilterReason::NoFreeSlot)
                     })
+                } else if held.contains(&c.host_id) {
+                    Some(Filtered::new(&c.host_id, FilterReason::MemoryHeld))
                 } else {
                     None
                 }
@@ -1500,16 +1622,24 @@ impl Placement {
             .collect();
         // When nothing is left, the first filter that emptied the field says
         // why; a host tried this round says it best.
-        if !candidates.iter().any(|c| untried(c) && fit(c) && free(c)) {
+        if !candidates.iter().any(open_to) {
             let reason = if !tried.is_empty() {
                 last_failure.unwrap_or(Unplaced::Unanswered)
             } else if candidates.is_empty() {
                 Unplaced::NoCandidate
             } else if !candidates.iter().any(fit) {
                 Unplaced::UnfitOrDraining
-            } else {
+            } else if !candidates.iter().any(|c| fit(c) && free(c)) {
                 Unplaced::NoFreeSlot
+            } else {
+                Unplaced::MemoryHeld
             };
+            // Any host's, not only the last one's: another may have refused since.
+            let short_of_memory = reason == Unplaced::MemoryHeld
+                || tried
+                    .values()
+                    .any(|(_, why)| *why == RefusalReason::Memory.as_str());
+            state.note_memory_wait(key, short_of_memory, to_hold);
             state.note_unplaced(key, reason);
             let decision = LoggedDecision {
                 filtered,
@@ -1520,18 +1650,15 @@ impl Placement {
             state.log.decided(decision, crate::clock::now());
             return None;
         }
-        // The hosts this queue waits for: their slots are taken. Not one that cannot
-        // take it, for as long as that lasts: the job goes elsewhere.
+        // The hosts this queue waits for: their slots are taken, or they are held for
+        // another. Not one that cannot take it, for as long as that lasts: the job
+        // goes elsewhere.
         let fleet_ram = candidates
             .iter()
-            .filter(|c| fit(c) && !(untried(c) && free(c)))
-            .filter(|c| tried.get(&c.host_id).is_none_or(|(able, _)| *able))
+            .filter(|c| fit(c) && able(c) && !open_to(c))
             .map(|c| c.ram_bytes.unwrap_or(u64::MAX))
             .max();
-        let eligible: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|c| untried(c) && fit(c) && free(c))
-            .collect();
+        let eligible: Vec<Candidate> = candidates.into_iter().filter(|c| open_to(c)).collect();
         let mut logged = LoggedDecision {
             filtered,
             ..state.decision_base(key)
@@ -1582,6 +1709,7 @@ impl Placement {
             }
         };
         let Some((chosen, estimate)) = chosen else {
+            state.note_memory_wait(key, true, to_hold);
             state.note_unplaced(key, Unplaced::NoMemoryFit);
             logged.reason = Some(Unplaced::NoMemoryFit.as_str().to_string());
             state.log.decided(logged, crate::clock::now());
@@ -1922,6 +2050,19 @@ mod tests {
         Silent,
     }
 
+    impl Answer {
+        fn ack(self, lease_id: &str) -> Option<LaunchAck> {
+            let refused = |reason| Some(LaunchAck::refused(lease_id, reason));
+            match self {
+                Self::Accept => Some(LaunchAck::accepted(lease_id)),
+                Self::Refuse => refused(RefusalReason::HostCapacity),
+                Self::Disabled => refused(RefusalReason::Disabled),
+                Self::Memory => refused(RefusalReason::Memory),
+                Self::Silent => None,
+            }
+        }
+    }
+
     struct FakeHost {
         rx: mpsc::Receiver<Outbound>,
     }
@@ -2020,25 +2161,10 @@ mod tests {
             while let Ok(Some(Outbound::Send(message))) =
                 tokio::time::timeout(Duration::from_millis(400), host.rx.recv()).await
             {
-                if let ServerMessage::Launch(launch) = &message {
-                    match how {
-                        Answer::Accept => {
-                            placement.acknowledged(id, LaunchAck::accepted(&launch.lease_id));
-                        }
-                        Answer::Refuse => placement.acknowledged(
-                            id,
-                            LaunchAck::refused(&launch.lease_id, RefusalReason::HostCapacity),
-                        ),
-                        Answer::Disabled => placement.acknowledged(
-                            id,
-                            LaunchAck::refused(&launch.lease_id, RefusalReason::Disabled),
-                        ),
-                        Answer::Memory => placement.acknowledged(
-                            id,
-                            LaunchAck::refused(&launch.lease_id, RefusalReason::Memory),
-                        ),
-                        Answer::Silent => {}
-                    }
+                if let ServerMessage::Launch(launch) = &message
+                    && let Some(ack) = how.ack(&launch.lease_id)
+                {
+                    placement.acknowledged(id, ack);
                 }
                 seen.push(message);
             }
@@ -3793,6 +3919,232 @@ mod tests {
         );
         assert_eq!(placement.state().committed_on("h"), 0);
         drop(host);
+    }
+
+    /// Placement by the samples of `light_and_mem`, a Mac of 24 GiB and one of
+    /// 3 GiB, and two queues: `mem` jobs, and later `light` ones.
+    struct TwoQueues {
+        placement: Arc<Placement>,
+        registry: Arc<Registry>,
+        hosts: Vec<(&'static str, FakeHost)>,
+        how: Answer,
+        mem: JobKey,
+        light: JobKey,
+    }
+
+    impl TwoQueues {
+        fn new() -> Self {
+            let (registry, placement) = light_and_mem();
+            let labels = &["rm-pool-linux", "heavy"];
+            let hosts = [("big", 24_u64 << 30), ("small", 3 << 30)]
+                .map(|(id, total)| {
+                    let host = connect_sized(
+                        &registry,
+                        id,
+                        LAUNCH_VERSION,
+                        labels,
+                        if id == "big" { 8 } else { 0 },
+                        total,
+                        Some(total),
+                    );
+                    (id, host)
+                })
+                .into();
+            let queue = |labels: &[&str], id, job: &str| {
+                placement
+                    .queued_job("octo/app", &required(labels), id, Some(job.to_string()))
+                    .expect("pool")
+            };
+            let mem = queue(labels, 1, "octo/app/mem");
+            let light = queue(POOL, 2, "octo/app/light");
+            for id in 3..=9 {
+                queue(POOL, id, "octo/app/light");
+            }
+            Self {
+                placement,
+                registry,
+                hosts,
+                how: Answer::Accept,
+                mem,
+                light,
+            }
+        }
+
+        /// Rebalances `key` with the hosts answering: the launches accepted.
+        async fn place(&mut self, key: &JobKey) -> u32 {
+            let placement = Arc::clone(&self.placement);
+            let rebalance = placement.rebalance(key);
+            tokio::pin!(rebalance);
+            loop {
+                tokio::select! {
+                    biased;
+                    report = &mut rebalance => return report.accepted,
+                    () = tokio::task::yield_now() => {
+                        for (id, host) in &mut self.hosts {
+                            while let Ok(Outbound::Send(message)) = host.rx.try_recv() {
+                                if let ServerMessage::Launch(launch) = message
+                                    && let Some(ack) = self.how.ack(&launch.lease_id)
+                                {
+                                    self.placement.acknowledged(id, ack);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn reason(&self, key: &JobKey) -> Option<Unplaced> {
+            self.placement
+                .state()
+                .unplaced
+                .get(key)
+                .map(|(why, _)| *why)
+        }
+
+        fn heartbeat(&self, free_slots: u32) {
+            let (connection, _) = self.registry.link("big").expect("connected");
+            self.registry.set_heartbeat(
+                "big",
+                connection,
+                Heartbeat {
+                    free_slots,
+                    free_ram_bytes: Some(24 << 30),
+                    ..Heartbeat::default()
+                },
+            );
+        }
+    }
+
+    /// DEV-1097: a job its host kept refusing for memory waited 57 minutes while
+    /// jobs queued later in another repository took that memory. By placement's own
+    /// figures both fit, so only a host kept free of other launches helps.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_is_held_for_a_queue_that_has_waited_long_for_its_memory() {
+        let mut two = TwoQueues::new();
+        let (mem, light) = (two.mem.clone(), two.light.clone());
+        two.how = Answer::Memory;
+        assert_eq!(two.place(&mem).await, 0);
+        assert_eq!(
+            two.reason(&mem),
+            Some(Unplaced::Refused(RefusalReason::Memory))
+        );
+        // Not yet: others go on.
+        two.how = Answer::Accept;
+        tokio::time::advance(MEMORY_HOLD_AFTER - Duration::from_secs(1)).await;
+        assert_eq!(two.place(&light).await, 8);
+        for id in 10..=11 {
+            let pool = required(POOL);
+            two.placement
+                .queued_job("octo/app", &pool, id, Some("octo/app/light".into()));
+        }
+        two.heartbeat(8);
+        // From the limit on, nothing of another queue starts there.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(two.place(&light).await, 0);
+        assert_eq!(two.reason(&light), Some(Unplaced::MemoryHeld));
+        let page = two.placement.log_since(0);
+        let blocked = page.decisions.last().expect("a decision");
+        assert_eq!(blocked.reason.as_deref(), Some("memory_held"));
+        assert!(
+            blocked
+                .filtered
+                .iter()
+                .any(|host| host.host_id == "big" && host.reason == FilterReason::MemoryHeld)
+        );
+        // The job it is held for takes it, and that ends the hold.
+        assert_eq!(two.place(&mem).await, 1);
+        assert_eq!(two.place(&light).await, 2);
+        assert!(two.placement.state().memory_waits.is_empty());
+    }
+
+    /// Two queues short of memory never hold a host against each other: the longer
+    /// wait goes first.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_waiting_longest_for_memory_is_never_held_up() {
+        let mut two = TwoQueues::new();
+        let (mem, light) = (two.mem.clone(), two.light.clone());
+        two.how = Answer::Memory;
+        two.place(&light).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        two.place(&mem).await;
+        tokio::time::advance(MEMORY_HOLD_AFTER).await;
+        two.how = Answer::Accept;
+        assert_eq!(two.place(&mem).await, 0);
+        assert_eq!(two.reason(&mem), Some(Unplaced::MemoryHeld));
+        assert!(two.place(&light).await > 0);
+        assert_eq!(two.place(&mem).await, 1);
+    }
+
+    /// The small Mac lacks the memory and the big one refuses only because the
+    /// queue's own profile is full there: holding the big one would help nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_where_the_queues_own_profile_is_full_is_not_held() {
+        let two = TwoQueues::new();
+        let refused_by_big = |reason: RefusalReason| {
+            let tried = HashMap::from([
+                ("small".to_string(), (true, RefusalReason::Memory.as_str())),
+                ("big".to_string(), (true, reason.as_str())),
+            ]);
+            let offered = two.placement.offer(
+                &two.mem,
+                &tried,
+                Some(Unplaced::Refused(reason)),
+                &mut Rebalanced::default(),
+                &mut None,
+            );
+            assert!(offered.is_none());
+            two.placement
+                .state()
+                .held_from(&two.light, crate::clock::now())
+        };
+        refused_by_big(RefusalReason::MaxCapacity);
+        tokio::time::advance(MEMORY_HOLD_AFTER).await;
+        assert!(refused_by_big(RefusalReason::MaxCapacity).is_empty());
+        assert!(refused_by_big(RefusalReason::Memory).contains("big"));
+    }
+
+    /// A wait outlasts a launch still being offered and a host with no free slot;
+    /// a hold ends when the queue does, and after [`MEMORY_HOLD_AT_MOST`].
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_outlasts_an_offer_and_ends_with_its_queue_or_its_time() {
+        let mut two = TwoQueues::new();
+        let (mem, light) = (two.mem.clone(), two.light.clone());
+        let held = |two: &TwoQueues| {
+            let state = two.placement.state();
+            !state.held_from(&light, crate::clock::now()).is_empty()
+        };
+        two.how = Answer::Memory;
+        two.place(&mem).await;
+        tokio::time::advance(MEMORY_HOLD_AFTER).await;
+        two.heartbeat(0);
+        two.place(&mem).await;
+        assert_eq!(two.reason(&mem), Some(Unplaced::NoFreeSlot));
+        assert!(held(&two));
+        two.heartbeat(8);
+        let offered = two.placement.offer(
+            &mem,
+            &HashMap::new(),
+            None,
+            &mut Rebalanced::default(),
+            &mut None,
+        );
+        let (lease_id, ..) = offered.expect("offered");
+        two.placement.expire(crate::clock::now());
+        assert!(held(&two), "its host may refuse it");
+        two.placement.state().leases.remove(&lease_id);
+
+        tokio::time::advance(MEMORY_HOLD_AT_MOST).await;
+        two.placement.expire(crate::clock::now());
+        assert!(!held(&two), "not for ever");
+
+        two.place(&mem).await;
+        tokio::time::advance(MEMORY_HOLD_AFTER).await;
+        assert!(held(&two));
+        let required = required(&["rm-pool-linux", "heavy"]);
+        two.placement.dequeued("octo/app", &required, 1);
+        two.placement.expire(crate::clock::now());
+        assert!(!held(&two), "its job is gone");
     }
 
     /// Connects `id` with a pool profile of `labels`, 8 free slots, `ram` free

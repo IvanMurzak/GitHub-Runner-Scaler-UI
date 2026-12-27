@@ -344,7 +344,8 @@ jobs.
 A queue left with fewer runners on their way than jobs says why, at most once a minute per queue
 in the log (`a pool queue is not placed`, with `reason` and, for a refusal, `refusal`) and in
 `stats`: `no_candidate` (no connected, covered host serves it with an enabled pool profile),
-`unfit_or_draining`, `no_free_slot`, `no_memory_fit`, `refused` (the last host tried refused:
+`unfit_or_draining`, `no_free_slot`, `no_memory_fit`, `memory_held` (every host with a free slot is
+[held for a queue](#a-long-wait-for-memory) that has waited longer for memory), `refused` (the last host tried refused:
 `max_capacity`, `host_capacity`, ...), or `unanswered`.
 
 ### On the host
@@ -511,7 +512,8 @@ and labels), not a single job:
    not the filter, so another job's heavy samples never keep it waiting, though it may land on a host
    too small for what it turns out to need. It reserves at most `COORDINATOR_DEFAULT_JOB_RAM`. Nor is anything filtered when the
    demand plus the margin is more than the total memory of every host that serves the queue, a host
-   with no slot free just now or whose refusal says only that its slots are taken included: no host could
+   with no slot free just now, whose refusal says only that its slots are taken, or that is
+   [held for another queue](#a-long-wait-for-memory) included: no host could
    ever hold it, so the job runs where the score says. When the biggest hosts are all free to take it, idle and still too
    short, what holds their memory is nothing placement can wait out, and the job runs on one of them.
    Otherwise the job waits for a host big enough, and does not start on one too small because that
@@ -541,8 +543,7 @@ and labels), not a single job:
 A runner takes any job of its queue, so a runner started for a light job can take a heavy one queued
 after it, and a host starts a launch's runner at once, so cancelling the launch does not stop it. For the
 same reason a queue's light jobs wait with its heaviest: while a heavy job waits for memory, a runner
-started for a light one elsewhere could take the heavy one instead. A job waiting for a big host has no
-priority over what else that host is given, so a busy host of another queue can keep it waiting. Jobs that
+started for a light one elsewhere could take the heavy one instead. Jobs that
 are much heavier than their neighbours do best with **a label of their own**
 (`runs-on: [rm-pool-linux, heavy]`), which makes them a queue of their own: in the simulation in
 `crates/coordinator/tests/balance_sim.rs`, the light jobs' median wait falls from up to minutes to the 15
@@ -574,6 +575,30 @@ chosen host's `chosen_cores`, `chosen_cpu_load_percent`, `chosen_disk_free_bytes
 (`cpu_busy`, `low_disk`, absent when none), how many candidates were `last_resorts`, and the
 `cpu_busy_percent` and `min_disk_free_bytes` in force; the per-host `placement score` lines carry
 `cores`, `cpu_load_percent`, `disk_free_bytes`, `last_resort` and the `cpu` points.
+
+### A long wait for memory
+
+A queue that has waited 5 minutes for memory (`no_memory_fit`, `memory_held`, or a host that refused
+with `memory`) **holds** one host: the one with the most memory in all among those that serve it and are
+not unfit or draining. No other queue is
+given a launch there, however light, until a host accepts one for the waiting queue. Without this, jobs
+queued later in other repositories could take the memory each time some is freed. The whole host is held, not
+just the memory the job needs, since a host may refuse by its own figures while placement's say it fits;
+so some of its slots can stand idle while its running jobs finish.
+
+- The waiting job still goes to any other host that can take it first.
+- Between queues that wait, the longest wait goes first, and is never held up by a younger one.
+- An accepted launch ends the queue's wait: its next job waits 5 minutes of its own before it holds a host.
+- A hold lasts at most an hour, then the wait starts over: what keeps the memory may be nothing
+  placement can wait out.
+- Only memory starts a wait: a queue whose hosts were only ever full (`no_free_slot`) holds none, so other
+  queues can still take the slots as they free. Full hosts do not end a wait already begun.
+- Nor is a host held while it refuses the job with `max_capacity`: the queue's own profile is full there,
+  and keeping other queues off frees nothing for it.
+- Only coordinated launches are held back, not runners a host starts from its own demand.
+
+The log says `a host is held for a queue that waits for memory` when it begins. Waits are kept in memory: a
+restarted coordinator counts them afresh.
 
 ### Memory estimates for the host's own admission
 
@@ -817,7 +842,7 @@ what it actually did: each placement decision with the score parts of every cand
 headroom, speed, CPU, bigfit, as the [weights](#weighted-placement) give them), why each other connected host
 was passed over (`no_candidate`: none of its pool profiles serves the queue; `not_ready`: connected
 but no hello or heartbeat yet; `unfit_or_draining`;
-`no_free_slot`; `tried`: it refused or did not answer earlier in the same round; a scored host with
+`no_free_slot`; `memory_held`: kept for a queue that has waited longer for memory; `tried`: it refused or did not answer earlier in the same round; a scored host with
 `fits: false` lacked the memory), the last resorts, the estimate and its source, and what became of
 the launch: offered, accepted, refused (with the host's reason) or unanswered, then claimed and
 finished; `cancelled` (its job left the queue first), `expired`, or `lost` (its host went away or

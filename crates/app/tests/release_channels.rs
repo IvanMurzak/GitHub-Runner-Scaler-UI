@@ -589,14 +589,32 @@ fn the_npm_manifests_refuse_to_render_when_a_digest_is_missing() {
 // Staging the publishable tree.
 // ----------------------------------------------------------------------------
 
+/// Stands in for `unzip -q ARCHIVE -d DIRECTORY` with the bsdtar Windows ships,
+/// which reads zip archives.
+const WINDOWS_UNZIP: &str = r#"#!/usr/bin/env bash
+exec "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$2" -C "$4"
+"#;
+
+/// npm-stage needs `unzip`. The release runs it on Linux, which has one; Git for
+/// Windows no longer ships it (2.56.1), so there the test brings a stand-in.
 fn stage(release: &FixtureRelease, out: &Path) -> (bool, String) {
-    run_channels(&[
-        "npm-stage",
-        &release.version,
-        &posix(&release.sums()),
-        &posix(&release.assets),
-        &posix(out),
-    ])
+    let tools = TempDir::new().expect("a temporary directory");
+    let mut path = std::env::var("PATH").expect("PATH");
+    if cfg!(windows) {
+        std::fs::write(tools.path().join("unzip"), WINDOWS_UNZIP).expect("the stand-in unzip");
+        path = format!("{};{path}", tools.path().display());
+    }
+    run_bash(
+        &channels_script(),
+        &[
+            "npm-stage",
+            &release.version,
+            &posix(&release.sums()),
+            &posix(&release.assets),
+            &posix(out),
+        ],
+        &[("PATH", &path)],
+    )
 }
 
 #[test]

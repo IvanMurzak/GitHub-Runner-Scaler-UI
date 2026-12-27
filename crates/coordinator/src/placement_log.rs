@@ -44,6 +44,8 @@ pub enum FilterReason {
     UnfitOrDraining,
     /// Its slots are taken, by its last heartbeat and the launches sent since.
     NoFreeSlot,
+    /// Held for a queue that has waited longer for memory.
+    MemoryHeld,
     /// Asked already in this round and it refused or did not answer (see
     /// `detail`).
     Tried,
@@ -140,7 +142,7 @@ pub struct LoggedDecision {
     /// Every other connected host, and why.
     pub filtered: Vec<Filtered>,
     /// Why nothing was offered: `no_candidate`, `unfit_or_draining`,
-    /// `no_free_slot`, `no_memory_fit`, `refused` or `unanswered`.
+    /// `no_free_slot`, `no_memory_fit`, `memory_held`, `refused` or `unanswered`.
     pub reason: Option<String>,
     /// For `refused`: the last host's reason.
     pub refusal: Option<String>,
