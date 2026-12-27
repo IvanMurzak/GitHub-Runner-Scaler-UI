@@ -578,8 +578,8 @@ chosen host's `chosen_cores`, `chosen_cpu_load_percent`, `chosen_disk_free_bytes
 ### A long wait for memory
 
 A queue that has waited 5 minutes for memory (`no_memory_fit`, `memory_held`, or a host that refused
-with `memory`) **holds** one host: the one with the most memory in all among the hosts that could take
-its job (total memory for its heaviest job plus the margin, not unfit or draining). No other queue is
+with `memory`) **holds** one host: the one with the most memory in all among those that serve it and are
+not unfit or draining. No other queue is
 given a launch there, however light, until a host accepts one for the waiting queue. Without this, jobs
 queued later in other repositories could take the memory each time some is freed. The whole host is held, not
 just the memory the job needs, since a host may refuse by its own figures while placement's say it fits;
@@ -590,6 +590,8 @@ so some of its slots can stand idle while its running jobs finish.
 - An accepted launch ends the queue's wait: its next job waits 5 minutes of its own before it holds a host.
 - A hold lasts at most an hour, then the wait starts over: what keeps the memory may be nothing
   placement can wait out.
+- Only memory counts: a queue whose hosts are merely full (`no_free_slot`) holds none, so other queues can
+  still take the slots as they free.
 - Only coordinated launches are held back, not runners a host starts from its own demand.
 
 The log says `a host is held for a queue that waits for memory` when it begins. Waits are kept in memory: a
